@@ -13,7 +13,9 @@ from fastapi.responses import JSONResponse
 app = FastAPI()
 
 
-ALLOWED_CHANNELS = None
+# ============================================================
+# Constants
+# ============================================================
 
 OBJECT_CODES = {
     "URI_INVALID",
@@ -35,15 +37,28 @@ ROW_CODES = {
 GEN_RE = re.compile(r"^[0-9]+$")
 CRC_RE = re.compile(r"^[0-9a-f]{8}$")
 
-# gs://bucket/object
+# GCS URI:
+#   gs://bucket/object
+#
+# Object names may legally contain spaces, #, ?, unicode,
+# repeated slashes, etc. Therefore do not over-restrict the
+# object-name portion.
 URI_RE = re.compile(r"^gs://[^/]+/.+$")
 
 SAFE_INT_MAX = 9007199254740991
 
+REQUIRED_ROW_KEYS = {
+    "id",
+    "entity",
+    "eventTime",
+    "revision",
+    "text",
+}
 
-def result(safe=True, reason="SAFE"):
-    return {"safe": safe, "reason": reason}
 
+# ============================================================
+# Helpers
+# ============================================================
 
 def utf8_key(value):
     if value is None:
@@ -55,12 +70,17 @@ def sorted_codes(codes):
     return sorted(set(codes), key=lambda x: x.encode("utf-8"))
 
 
-# ------------------------------------------------------------
+def compact_json(value):
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+# ============================================================
 # CRC32C
-# ------------------------------------------------------------
-
-CRC32C_TABLE = []
-
+# ============================================================
 
 def _make_crc32c_table():
     table = []
@@ -68,11 +88,13 @@ def _make_crc32c_table():
 
     for i in range(256):
         crc = i
+
         for _ in range(8):
             if crc & 1:
                 crc = (crc >> 1) ^ poly
             else:
                 crc >>= 1
+
         table.append(crc)
 
     return table
@@ -94,21 +116,27 @@ def crc32c_hex(data: bytes) -> str:
     return f"{crc32c(data):08x}"
 
 
-# ------------------------------------------------------------
+# ============================================================
 # Unicode / canonicalization
-# ------------------------------------------------------------
+# ============================================================
 
 def canonical_text(value: str) -> str:
     value = unicodedata.normalize("NFKC", value)
     value = value.lower()
-    value = "".join(" " if ch.isspace() else ch for ch in value)
+
+    value = "".join(
+        " " if ch.isspace() else ch
+        for ch in value
+    )
+
     value = re.sub(r" +", " ", value)
+
     return value.strip()
 
 
-# ------------------------------------------------------------
+# ============================================================
 # Timestamp
-# ------------------------------------------------------------
+# ============================================================
 
 TIME_RE = re.compile(
     r"^"
@@ -130,7 +158,9 @@ def parse_time(value):
 
     try:
         if value.endswith("Z"):
-            dt = datetime.fromisoformat(value[:-1] + "+00:00")
+            dt = datetime.fromisoformat(
+                value[:-1] + "+00:00"
+            )
         else:
             dt = datetime.fromisoformat(value)
 
@@ -141,21 +171,23 @@ def parse_time(value):
 
         total_seconds = abs(offset.total_seconds())
 
+        # ISO-8601 timezone offsets allowed here are
+        # [-14:00, +14:00].
         if total_seconds > 14 * 3600:
             return None
 
+        # At the boundary, only exactly ±14:00 is valid.
         if total_seconds == 14 * 3600:
-            # ±14:00 only
             if offset.total_seconds() % 3600 != 0:
                 return None
 
         dt = dt.astimezone(timezone.utc)
 
-        # datetime only supports microseconds. Input is max 3 digits.
-        ms = dt.microsecond // 1000
+        # Input precision is at most milliseconds.
+        milliseconds = dt.microsecond // 1000
 
         return dt.replace(
-            microsecond=ms * 1000
+            microsecond=milliseconds * 1000
         )
 
     except (ValueError, OverflowError):
@@ -168,42 +200,55 @@ def canonical_time(value):
     if dt is None:
         return None
 
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+    return (
+        dt.strftime("%Y-%m-%dT%H:%M:%S.")
+        + f"{dt.microsecond // 1000:03d}Z"
+    )
 
 
-# ------------------------------------------------------------
-# URL / object validation
-# ------------------------------------------------------------
+# ============================================================
+# Object identity validation
+# ============================================================
 
 def valid_generation(value):
-    return isinstance(value, str) and bool(GEN_RE.fullmatch(value))
+    return (
+        isinstance(value, str)
+        and bool(GEN_RE.fullmatch(value))
+    )
 
 
 def valid_crc(value):
-    return isinstance(value, str) and bool(CRC_RE.fullmatch(value))
+    return (
+        isinstance(value, str)
+        and bool(CRC_RE.fullmatch(value))
+    )
 
 
-# ------------------------------------------------------------
-# JSONL
-# ------------------------------------------------------------
+def valid_uri(value):
+    return (
+        isinstance(value, str)
+        and bool(URI_RE.fullmatch(value))
+    )
 
-REQUIRED_ROW_KEYS = {
-    "id",
-    "entity",
-    "eventTime",
-    "revision",
-    "text",
-}
 
+# ============================================================
+# JSONL validation
+# ============================================================
 
 def validate_row(row):
     if not isinstance(row, dict):
         return False
 
+    # Exact schema: no missing and no extra fields.
     if set(row.keys()) != REQUIRED_ROW_KEYS:
         return False
 
-    for field in ("id", "entity", "eventTime", "text"):
+    for field in (
+        "id",
+        "entity",
+        "eventTime",
+        "text",
+    ):
         if not isinstance(row[field], str):
             return False
 
@@ -215,7 +260,10 @@ def validate_row(row):
     if not isinstance(revision, int):
         return False
 
-    if revision < 0 or revision > SAFE_INT_MAX:
+    if revision < 0:
+        return False
+
+    if revision > SAFE_INT_MAX:
         return False
 
     if parse_time(row["eventTime"]) is None:
@@ -233,7 +281,7 @@ def parse_jsonl(content):
 
     rows = []
 
-    # Blank lines ignored.
+    # Blank lines are ignored.
     for line in content.splitlines():
         if not line.strip():
             continue
@@ -254,9 +302,9 @@ def parse_jsonl(content):
     return rows, None
 
 
-# ------------------------------------------------------------
+# ============================================================
 # Policy
-# ------------------------------------------------------------
+# ============================================================
 
 def valid_policy(policy):
     if not isinstance(policy, dict):
@@ -270,24 +318,29 @@ def valid_policy(policy):
     if min_time is None or max_time is None:
         return False, None, None, None
 
-    if not isinstance(threshold, (int, float)) or isinstance(threshold, bool):
+    if (
+        not isinstance(threshold, (int, float))
+        or isinstance(threshold, bool)
+    ):
         return False, None, None, None
 
     if not math.isfinite(float(threshold)):
         return False, None, None, None
 
-    if not (0 <= float(threshold) <= 1):
+    threshold = float(threshold)
+
+    if not (0 <= threshold <= 1):
         return False, None, None, None
 
     if min_time > max_time:
         return False, None, None, None
 
-    return True, min_time, max_time, float(threshold)
+    return True, min_time, max_time, threshold
 
 
-# ------------------------------------------------------------
-# Word set for contamination
-# ------------------------------------------------------------
+# ============================================================
+# Contamination
+# ============================================================
 
 def word_set(text):
     words = set()
@@ -319,12 +372,15 @@ def jaccard(a, b):
     return len(a & b) / len(union)
 
 
-# ------------------------------------------------------------
-# Split
-# ------------------------------------------------------------
+# ============================================================
+# Deterministic split
+# ============================================================
 
 def split_for_entity(entity):
-    digest = hashlib.sha256(entity.encode("utf-8")).digest()
+    digest = hashlib.sha256(
+        entity.encode("utf-8")
+    ).digest()
+
     bucket = digest[0] % 10
 
     if bucket <= 5:
@@ -336,20 +392,11 @@ def split_for_entity(entity):
     return "test"
 
 
-# ------------------------------------------------------------
-# Deterministic compact JSON
-# ------------------------------------------------------------
-
-def compact_json(value):
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-
+# ============================================================
+# Deterministic row serialization / digests
+# ============================================================
 
 def row_json(row):
-    # Exact key order required by the question.
     ordered = {
         "id": row["id"],
         "entity": row["entity"],
@@ -363,124 +410,198 @@ def row_json(row):
 
 def digest_rows(rows):
     data = b"".join(
-        (row_json(row) + "\n").encode("utf-8")
+        (
+            row_json(row) + "\n"
+        ).encode("utf-8")
         for row in rows
     )
 
     return hashlib.sha256(data).hexdigest()
 
 
-# ------------------------------------------------------------
+# ============================================================
 # Main processing
-# ------------------------------------------------------------
+# ============================================================
 
 def process(payload):
+
     policy = payload.get("policy")
     objects = payload.get("objects")
 
-    policy_ok, min_time, max_time, threshold = valid_policy(policy)
+    policy_ok, min_time, max_time, threshold = valid_policy(
+        policy
+    )
 
     rejected_objects = []
     rejected_rows = []
     valid_objects = []
 
-    # --------------------------------------------------------
-    # Validate every source object independently.
-    # --------------------------------------------------------
+    # ========================================================
+    # Validate source objects
+    # ========================================================
 
     for obj in objects:
+
+        # A malformed object is still represented as one
+        # rejected object rather than crashing the request.
         if not isinstance(obj, dict):
             obj = {}
 
-        uri = obj.get("uri") if isinstance(obj.get("uri"), str) else None
-        codes = []
-
         supplied_uri = obj.get("uri")
 
-        if not isinstance(supplied_uri, str) or not URI_RE.fullmatch(supplied_uri):
+        codes = []
+
+        # ----------------------------------------------------
+        # URI
+        # ----------------------------------------------------
+
+        if not valid_uri(supplied_uri):
             codes.append("URI_INVALID")
+
+        # ----------------------------------------------------
+        # Generation
+        # ----------------------------------------------------
 
         generation = obj.get("generation")
         fetched_generation = obj.get("fetchedGeneration")
 
-        gen_valid = valid_generation(generation)
-        fetched_valid = valid_generation(fetched_generation)
+        generation_valid = valid_generation(
+            generation
+        )
 
-        if not gen_valid or not fetched_valid:
+        fetched_generation_valid = valid_generation(
+            fetched_generation
+        )
+
+        if (
+            not generation_valid
+            or not fetched_generation_valid
+        ):
             codes.append("GENERATION_INVALID")
 
-        if gen_valid and fetched_valid and generation != fetched_generation:
+        elif generation != fetched_generation:
             codes.append("GENERATION_MISMATCH")
 
+        # ----------------------------------------------------
+        # CRC32C
+        # ----------------------------------------------------
+
         crc = obj.get("crc32c")
+
         crc_valid = valid_crc(crc)
 
         if not crc_valid:
             codes.append("CRC32C_INVALID")
 
+        # CRC mismatch is only meaningful when both:
+        #   1. content is valid string data
+        #   2. supplied CRC has valid syntax
         content = obj.get("content")
 
-        # Only check CRC mismatch when content is a string
-        # and CRC syntax is valid.
-        if isinstance(content, str) and crc_valid:
-            actual_crc = crc32c_hex(content.encode("utf-8"))
+        if (
+            isinstance(content, str)
+            and crc_valid
+        ):
+            actual_crc = crc32c_hex(
+                content.encode("utf-8")
+            )
+
             if actual_crc != crc:
                 codes.append("CRC32C_MISMATCH")
 
+        # ----------------------------------------------------
+        # Schema identifier
+        # ----------------------------------------------------
+
         if obj.get("schemaId") != "training-v1":
             codes.append("SCHEMA_INVALID")
+
+        # ----------------------------------------------------
+        # JSONL content
+        # ----------------------------------------------------
 
         rows = None
 
         if not isinstance(content, str):
             codes.append("SCHEMA_INVALID")
-        else:
-            parsed, error = parse_jsonl(content)
 
-            if error:
-                codes.append(error)
+        else:
+            parsed_rows, jsonl_error = parse_jsonl(
+                content
+            )
+
+            if jsonl_error:
+                codes.append(jsonl_error)
             else:
-                rows = parsed
+                rows = parsed_rows
+
+        # ----------------------------------------------------
+        # Reject object if ANY object-level error exists
+        # ----------------------------------------------------
 
         codes = sorted_codes(codes)
 
         if codes:
-            rejected_objects.append({
-                "uri": supplied_uri if isinstance(supplied_uri, str) else None,
-                "reasonCodes": codes,
-            })
+            rejected_objects.append(
+                {
+                    "uri": (
+                        supplied_uri
+                        if isinstance(
+                            supplied_uri,
+                            str,
+                        )
+                        else None
+                    ),
+                    "reasonCodes": codes,
+                }
+            )
             continue
 
-        valid_objects.append({
-            "uri": uri,
-            "generation": generation,
-            "crc32c": crc,
-            "schemaId": obj.get("schemaId"),
-            "rows": rows,
-        })
+        # ----------------------------------------------------
+        # Object is fully valid
+        # ----------------------------------------------------
 
-    # --------------------------------------------------------
-    # Canonicalize all valid rows.
-    # --------------------------------------------------------
+        valid_objects.append(
+            {
+                "uri": supplied_uri,
+                "generation": generation,
+                "crc32c": crc,
+                "schemaId": obj.get("schemaId"),
+                "rows": rows,
+            }
+        )
+
+    # ========================================================
+    # Canonicalize rows
+    # ========================================================
 
     canonical_rows = []
 
     for obj in valid_objects:
         for raw in obj["rows"]:
+
             row = {
                 "id": raw["id"],
-                "entity": canonical_text(raw["entity"]),
-                "eventTime": canonical_time(raw["eventTime"]),
+                "entity": canonical_text(
+                    raw["entity"]
+                ),
+                "eventTime": canonical_time(
+                    raw["eventTime"]
+                ),
                 "revision": raw["revision"],
-                "text": canonical_text(raw["text"]),
+                "text": canonical_text(
+                    raw["text"]
+                ),
             }
 
+            # Internal provenance.
             row["_source_uri"] = obj["uri"]
+
             canonical_rows.append(row)
 
-    # --------------------------------------------------------
-    # Deduplicate.
-    # --------------------------------------------------------
+    # ========================================================
+    # Deduplicate
+    # ========================================================
 
     groups = {}
 
@@ -490,12 +611,16 @@ def process(payload):
             row["eventTime"],
             row["text"],
         )
+
         groups.setdefault(key, []).append(row)
 
     retained = []
 
     for group in groups.values():
-        # Highest revision first, then UTF-8 smallest ID.
+
+        # Highest revision wins.
+        #
+        # If revisions tie, UTF-8 smallest ID wins.
         winner = sorted(
             group,
             key=lambda r: (
@@ -510,45 +635,57 @@ def process(payload):
             if loser is winner:
                 continue
 
-            rejected_rows.append({
-                "id": loser["id"],
-                "reasonCodes": ["DUPLICATE"],
-            })
+            rejected_rows.append(
+                {
+                    "id": loser["id"],
+                    "reasonCodes": ["DUPLICATE"],
+                }
+            )
 
-    # --------------------------------------------------------
-    # Policy + window.
-    # --------------------------------------------------------
+    # ========================================================
+    # Policy + time window
+    # ========================================================
 
-    policy_valid = policy_ok
+    if not policy_ok:
 
-    if not policy_valid:
         for row in retained:
-            rejected_rows.append({
-                "id": row["id"],
-                "reasonCodes": ["POLICY_INVALID"],
-            })
+            rejected_rows.append(
+                {
+                    "id": row["id"],
+                    "reasonCodes": ["POLICY_INVALID"],
+                }
+            )
 
         retained = []
 
     else:
+
         kept_after_window = []
 
         for row in retained:
+
             dt = parse_time(row["eventTime"])
 
-            if dt < min_time or dt > max_time:
-                rejected_rows.append({
-                    "id": row["id"],
-                    "reasonCodes": ["OUT_OF_WINDOW"],
-                })
+            if (
+                dt < min_time
+                or dt > max_time
+            ):
+                rejected_rows.append(
+                    {
+                        "id": row["id"],
+                        "reasonCodes": [
+                            "OUT_OF_WINDOW"
+                        ],
+                    }
+                )
             else:
                 kept_after_window.append(row)
 
         retained = kept_after_window
 
-    # --------------------------------------------------------
-    # Split.
-    # --------------------------------------------------------
+    # ========================================================
+    # Split
+    # ========================================================
 
     splits = {
         "train": [],
@@ -557,46 +694,69 @@ def process(payload):
     }
 
     for row in retained:
-        split = split_for_entity(row["entity"])
+
+        split = split_for_entity(
+            row["entity"]
+        )
+
         splits[split].append(row)
 
-    # --------------------------------------------------------
-    # Contamination.
-    # --------------------------------------------------------
+    # ========================================================
+    # Contamination
+    # ========================================================
 
-    train_words = [
+    train_word_sets = [
         word_set(row["text"])
         for row in splits["train"]
     ]
 
-    for split_name in ("validation", "test"):
+    for split_name in (
+        "validation",
+        "test",
+    ):
+
         final_rows = []
 
         for row in splits[split_name]:
+
             words = word_set(row["text"])
 
             contaminated = False
 
-            for train_word_set in train_words:
-                if jaccard(words, train_word_set) >= threshold:
+            for train_words in train_word_sets:
+
+                if (
+                    jaccard(
+                        words,
+                        train_words,
+                    )
+                    >= threshold
+                ):
                     contaminated = True
                     break
 
             if contaminated:
-                rejected_rows.append({
-                    "id": row["id"],
-                    "reasonCodes": ["TRAIN_CONTAMINATION"],
-                })
+
+                rejected_rows.append(
+                    {
+                        "id": row["id"],
+                        "reasonCodes": [
+                            "TRAIN_CONTAMINATION"
+                        ],
+                    }
+                )
+
             else:
                 final_rows.append(row)
 
         splits[split_name] = final_rows
 
-    # --------------------------------------------------------
-    # Sort split rows.
-    # --------------------------------------------------------
+    # ========================================================
+    # Sort split rows deterministically
+    # ========================================================
 
     for split_name in splits:
+
         splits[split_name].sort(
             key=lambda r: (
                 utf8_key(r["id"]),
@@ -604,13 +764,18 @@ def process(payload):
             )
         )
 
-    # --------------------------------------------------------
-    # Remove internal fields before output.
-    # --------------------------------------------------------
+    # ========================================================
+    # Remove internal fields
+    # ========================================================
 
     clean_splits = {}
 
-    for split_name in ("train", "validation", "test"):
+    for split_name in (
+        "train",
+        "validation",
+        "test",
+    ):
+
         clean_splits[split_name] = [
             {
                 "id": row["id"],
@@ -622,24 +787,29 @@ def process(payload):
             for row in splits[split_name]
         ]
 
-    # --------------------------------------------------------
-    # Sort rejected rows and merge same ID reason codes.
-    # --------------------------------------------------------
+    # ========================================================
+    # Merge rejected rows by ID
+    # ========================================================
 
     merged_rejected = {}
 
     for item in rejected_rows:
+
         rid = item["id"]
 
         if rid not in merged_rejected:
             merged_rejected[rid] = set()
 
-        merged_rejected[rid].update(item["reasonCodes"])
+        merged_rejected[rid].update(
+            item["reasonCodes"]
+        )
 
     rejected_rows_final = [
         {
             "id": rid,
-            "reasonCodes": sorted_codes(codes),
+            "reasonCodes": sorted_codes(
+                codes
+            ),
         }
         for rid, codes in merged_rejected.items()
     ]
@@ -651,9 +821,9 @@ def process(payload):
         )
     )
 
-    # --------------------------------------------------------
-    # Sort rejected objects.
-    # --------------------------------------------------------
+    # ========================================================
+    # Sort rejected objects
+    # ========================================================
 
     rejected_objects.sort(
         key=lambda x: (
@@ -662,9 +832,9 @@ def process(payload):
         )
     )
 
-    # --------------------------------------------------------
-    # Lineage.
-    # --------------------------------------------------------
+    # ========================================================
+    # Lineage
+    # ========================================================
 
     lineage = [
         {
@@ -683,15 +853,25 @@ def process(payload):
         )
     )
 
-    # --------------------------------------------------------
-    # Digests.
-    # --------------------------------------------------------
+    # ========================================================
+    # Digests
+    # ========================================================
 
     digests = {
-        "train": digest_rows(clean_splits["train"]),
-        "validation": digest_rows(clean_splits["validation"]),
-        "test": digest_rows(clean_splits["test"]),
+        "train": digest_rows(
+            clean_splits["train"]
+        ),
+        "validation": digest_rows(
+            clean_splits["validation"]
+        ),
+        "test": digest_rows(
+            clean_splits["test"]
+        ),
     }
+
+    # ========================================================
+    # Final response
+    # ========================================================
 
     return {
         "splits": clean_splits,
@@ -702,30 +882,46 @@ def process(payload):
     }
 
 
-# ------------------------------------------------------------
+# ============================================================
 # HTTP endpoint
-# ------------------------------------------------------------
+# ============================================================
 
 @app.post("/build-corpus")
 async def build_corpus(request: Request):
+
     try:
         payload = await request.json()
+
     except Exception:
         return JSONResponse(
             status_code=400,
-            content={"error": "INVALID_INPUT"},
+            content={
+                "error": "INVALID_INPUT"
+            },
         )
 
     if not isinstance(payload, dict):
         return JSONResponse(
             status_code=400,
-            content={"error": "INVALID_INPUT"},
+            content={
+                "error": "INVALID_INPUT"
+            },
         )
 
-    if "policy" not in payload or not isinstance(payload.get("objects"), list):
+    # Request-level validation.
+    if (
+        "policy" not in payload
+        or "objects" not in payload
+        or not isinstance(
+            payload.get("objects"),
+            list,
+        )
+    ):
         return JSONResponse(
             status_code=400,
-            content={"error": "INVALID_INPUT"},
+            content={
+                "error": "INVALID_INPUT"
+            },
         )
 
     try:
@@ -733,14 +929,19 @@ async def build_corpus(request: Request):
             status_code=200,
             content=process(payload),
         )
+
     except Exception:
-        # Keep the public endpoint from turning an unexpected
-        # malformed probe into a 500.
         return JSONResponse(
             status_code=500,
-            content={"error": "INTERNAL_ERROR"},
+            content={
+                "error": "INTERNAL_ERROR"
+            },
         )
 
+
+# ============================================================
+# Health
+# ============================================================
 
 @app.get("/health")
 async def health():
